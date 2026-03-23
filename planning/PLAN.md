@@ -168,6 +168,8 @@ Both the simulator and the Massive client implement the same abstract interface.
 
 - A single background task (simulator or Massive poller) writes to an in-memory price cache
 - The cache holds the latest price, previous price, and timestamp for each ticker
+- When a ticker is added to the watchlist, the background task begins tracking it automatically — no SSE restart required
+- The cache also maintains a short rolling price history per ticker (last 10 minutes at ~500ms cadence, capped at 1200 points) to serve the `/api/prices/history/{ticker}` endpoint
 - SSE streams read from this cache and push updates to connected clients
 - This architecture supports future multi-user scenarios without changes to the data layer
 
@@ -178,6 +180,12 @@ Both the simulator and the Massive client implement the same abstract interface.
 - Server pushes price updates for all tickers known to the system at a regular cadence (~500ms) — in the single-user model this is equivalent to the user's watchlist
 - Each SSE event contains ticker, price, previous price, timestamp, and change direction
 - Client handles reconnection automatically (EventSource has built-in retry)
+
+### Daily Change %
+
+- Calculated relative to the **session-open price**: the first price recorded for each ticker when it enters the price cache (on server start or when first added to the watchlist)
+- The simulator seeds each ticker's session-open price at startup; new tickers added later use their first cached price as the session open
+- SSE events include the session-open price so the frontend can compute the % change without a separate request
 
 ---
 
@@ -215,6 +223,7 @@ All tables include a `user_id` column defaulting to `"default"`. This is hardcod
 - `avg_cost` REAL
 - `updated_at` TEXT (ISO timestamp)
 - UNIQUE constraint on `(user_id, ticker)`
+- When a position is fully sold, the row stays with `quantity=0` (not deleted) to preserve `avg_cost` for display
 
 **trades** — Trade history (append-only log)
 - `id` TEXT PRIMARY KEY (UUID)
@@ -228,8 +237,9 @@ All tables include a `user_id` column defaulting to `"default"`. This is hardcod
 **portfolio_snapshots** — Portfolio value over time (for P&L chart). Recorded every 30 seconds by a background task, and immediately after each trade execution.
 - `id` TEXT PRIMARY KEY (UUID)
 - `user_id` TEXT (default: `"default"`)
-- `total_value` REAL
+- `total_value` REAL — `cash_balance + sum(quantity × current_price)` for all positions
 - `recorded_at` TEXT (ISO timestamp)
+- Rows older than 7 days are purged on each snapshot write to keep the table bounded
 
 **chat_messages** — Conversation history with LLM
 - `id` TEXT PRIMARY KEY (UUID)
@@ -252,6 +262,7 @@ All tables include a `user_id` column defaulting to `"default"`. This is hardcod
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/api/stream/prices` | SSE stream of live price updates |
+| GET | `/api/prices/history/{ticker}` | Recent price history for a ticker (last 10 min, up to 1200 points) — used to seed sparklines and the main chart on load |
 
 ### Portfolio
 | Method | Path | Description |
@@ -271,11 +282,69 @@ All tables include a `user_id` column defaulting to `"default"`. This is hardcod
 | Method | Path | Description |
 |--------|------|-------------|
 | POST | `/api/chat` | Send a message, receive complete JSON response (message + executed actions) |
+| GET | `/api/chat/history` | Recent chat messages for display on page load (last 50 messages, ordered ascending) |
 
 ### System
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/api/health` | Health check (for Docker/deployment) |
+
+### Response Shapes
+
+**`GET /api/portfolio`**
+
+```json
+{
+  "cash_balance": 7500.00,
+  "equity_value": 5000.00,
+  "total_value": 12500.00,
+  "positions": [
+    {
+      "ticker": "AAPL",
+      "quantity": 10,
+      "avg_cost": 185.00,
+      "current_price": 192.50,
+      "unrealized_pnl": 75.00,
+      "pnl_pct": 4.05
+    }
+  ]
+}
+```
+
+**`GET /api/prices/history/{ticker}`**
+
+```json
+{
+  "ticker": "AAPL",
+  "prices": [
+    {"price": 191.50, "timestamp": "2026-03-19T14:23:01Z"},
+    {"price": 191.75, "timestamp": "2026-03-19T14:23:01.5Z"}
+  ]
+}
+```
+
+**`GET /api/chat/history`**
+
+```json
+{
+  "messages": [
+    {
+      "id": "uuid",
+      "role": "user",
+      "content": "Buy 5 shares of AAPL",
+      "actions": null,
+      "created_at": "2026-03-19T14:23:01Z"
+    },
+    {
+      "id": "uuid",
+      "role": "assistant",
+      "content": "Done — bought 5 AAPL at $192.50.",
+      "actions": {"trades": [{"ticker": "AAPL", "side": "buy", "quantity": 5, "price": 192.50}], "watchlist_changes": []},
+      "created_at": "2026-03-19T14:23:02Z"
+    }
+  ]
+}
+```
 
 ---
 
@@ -290,7 +359,7 @@ There is an OPENROUTER_API_KEY in the .env file in the project root.
 When the user sends a chat message, the backend:
 
 1. Loads the user's current portfolio context (cash, positions with P&L, watchlist with live prices, total portfolio value)
-2. Loads recent conversation history from the `chat_messages` table
+2. Loads the last 20 messages from the `chat_messages` table as conversation history (to avoid exceeding context limits)
 3. Constructs a prompt with a system message, portfolio context, conversation history, and the user's new message
 4. Calls the LLM via LiteLLM → OpenRouter, requesting structured output, using the cerebras-inference skill
 5. Parses the complete structured JSON response
@@ -315,8 +384,10 @@ The LLM is instructed to respond with JSON matching this schema:
 ```
 
 - `message` (required): The conversational text shown to the user
-- `trades` (optional): Array of trades to auto-execute. Each trade goes through the same validation as manual trades (sufficient cash for buys, sufficient shares for sells)
-- `watchlist_changes` (optional): Array of watchlist modifications
+- `trades` (required): Array of trades to auto-execute — always present, empty array `[]` when no trades. Each trade goes through the same validation as manual trades (sufficient cash for buys, sufficient shares for sells)
+- `watchlist_changes` (required): Array of watchlist modifications — always present, empty array `[]` when no changes
+
+The backend must handle both the canonical form (empty arrays) and omitted keys gracefully, but the LLM is instructed to always include both fields.
 
 ### Auto-Execution
 
@@ -344,6 +415,13 @@ When `LLM_MOCK=true`, the backend returns deterministic mock responses instead o
 - Development without an API key
 - CI/CD pipelines
 
+**Mock response content** — the mock returns a fixed response based on the last word of the user's message:
+- Default (any message): `{ "message": "I'm your AI trading assistant. How can I help?", "trades": [], "watchlist_changes": [] }`
+- If the message contains `"buy"`: `{ "message": "Bought 1 share of AAPL.", "trades": [{"ticker": "AAPL", "side": "buy", "quantity": 1}], "watchlist_changes": [] }`
+- If the message contains `"watch"`: `{ "message": "Added PYPL to your watchlist.", "trades": [], "watchlist_changes": [{"ticker": "PYPL", "action": "add"}] }`
+
+This covers the three key E2E test scenarios: plain chat, trade execution, and watchlist change.
+
 ---
 
 ## 10. Frontend Design
@@ -352,13 +430,13 @@ When `LLM_MOCK=true`, the backend returns deterministic mock responses instead o
 
 The frontend is a single-page application with a dense, terminal-inspired layout. The specific component architecture and layout system is up to the Frontend Engineer, but the UI should include these elements:
 
-- **Watchlist panel** — grid/table of watched tickers with: ticker symbol, current price (flashing green/red on change), daily change %, and a sparkline mini-chart (accumulated from SSE since page load)
-- **Main chart area** — larger chart for the currently selected ticker, with at minimum price over time. Clicking a ticker in the watchlist selects it here.
+- **Watchlist panel** — grid/table of watched tickers with: ticker symbol, current price (flashing green/red on change), daily change % (computed from session-open price included in SSE events), and a sparkline mini-chart (seeded from `/api/prices/history/{ticker}` on load, then extended live from SSE)
+- **Main chart area** — larger chart for the currently selected ticker. Seeded with historical data from `/api/prices/history/{ticker}` when a ticker is selected, then extended live from SSE. Clicking a ticker in the watchlist selects it here.
 - **Portfolio heatmap** — treemap visualization where each rectangle is a position, sized by portfolio weight, colored by P&L (green = profit, red = loss)
 - **P&L chart** — line chart showing total portfolio value over time, using data from `portfolio_snapshots`
 - **Positions table** — tabular view of all positions: ticker, quantity, avg cost, current price, unrealized P&L, % change
 - **Trade bar** — simple input area: ticker field, quantity field, buy button, sell button. Market orders, instant fill.
-- **AI chat panel** — docked/collapsible sidebar. Message input, scrolling conversation history, loading indicator while waiting for LLM response. Trade executions and watchlist changes shown inline as confirmations.
+- **AI chat panel** — docked/collapsible sidebar. Message input, scrolling conversation history (seeded from `GET /api/chat/history` on load), loading indicator while waiting for LLM response. Trade executions and watchlist changes appear as distinct visual cards/badges inside the assistant's message bubble — each executed trade and watchlist change is listed inline below the assistant's text.
 - **Header** — portfolio total value (updating live), connection status indicator, cash balance
 
 ### Technical Notes
@@ -454,3 +532,4 @@ The container is designed to deploy to AWS App Runner, Render, or any container 
 - Portfolio visualization: heatmap renders with correct colors, P&L chart has data points
 - AI chat (mocked): send a message, receive a response, trade execution appears inline
 - SSE resilience: disconnect and verify reconnection
+
