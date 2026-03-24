@@ -2,24 +2,20 @@
 
 ## Findings
 
-1. High: `README.md:16-27`, `README.md:47-67`
-   The rewritten root README now points users at files and directories that do not exist in this repository: `.env.example`, `scripts/start_mac.sh`, `scripts/start_windows.ps1`, `frontend/`, `test/`, and `test/docker-compose.test.yml`. The repo root currently contains only `backend/`, `planning/`, and Claude/plugin metadata, so the documented quick start, development flow, and E2E instructions all fail immediately.
+1. High: Removing a watchlist ticker breaks pricing for open positions.
+   `backend/app/routers/watchlist.py:83-99` always calls `market_source.remove_ticker()` when a symbol leaves the watchlist. In the simulator path that also evicts the quote from the cache (`backend/app/market/simulator.py:251-255`). The rest of the portfolio flow still requires a live cached price: sells are rejected when no price is available (`backend/app/routers/portfolio.py:84-87`), trade snapshots skip unpriced positions (`backend/app/routers/portfolio.py:195-198`), and the background snapshot loop does the same (`backend/app/main.py:46-50`). If a user removes a symbol they still hold, they can no longer sell it and portfolio value/history understates the account until the ticker is added back.
 
-2. High: `.claude/settings.json:2-13`, `independent-reviewer/hooks/hooks.json:2-13`
-   Both new `Stop` hooks run `codex exec` automatically at the end of a session and write review output back into the repo. That creates an unexpected side effect for every stop event, even when no review was requested. The two hook definitions also disagree on the output path (`planning/REVIEW.md` vs `planning/review.md`), which will split behavior on case-sensitive filesystems.
+2. Medium: Chat requests block the FastAPI worker while waiting on the LLM.
+   `backend/app/services/llm.py:158-178` is declared `async`, but it calls synchronous `litellm.completion(...)` directly. Under Uvicorn that blocks the event loop during network I/O to OpenRouter, so one slow chat request can delay unrelated API requests and SSE price streaming. This should use LiteLLM's async API or an explicit thread offload.
 
-3. Medium: `.claude/agents/change-reviewer.md:6-10`, `.claude/agents/codex-reviewer.md:6-8`, `.claude/agents/reviewer.md:6`
-   The reviewer agent definitions are not internally consistent and two of them contain broken paths. `codex-reviewer.md` refers to `palnning/PLAN.md`, `reviewer.md` refers to `planing/PLAN.md`, and all three agents write to `planning/REVIEW.md` instead of the lowercase path used elsewhere. As shipped, these prompts are unreliable for manual use.
+3. Medium: The initial chart history is plotted with the wrong time unit.
+   `backend/app/market/models.py:16` and `backend/app/routers/market.py:30-32` expose price history timestamps as Unix seconds. `frontend/src/components/MainChart.tsx:96-100` treats those values like date strings and runs them through `new Date(...)`, which interprets numeric input as milliseconds. The backfilled history therefore lands near January 1970, while live SSE updates use seconds directly at `frontend/src/components/MainChart.tsx:116-123`, stretching the chart across the wrong time range.
 
-4. Medium: `planning/PLAN.md:171-188`, `planning/PLAN.md:265`, `planning/PLAN.md:285`, `planning/PLAN.md:433-439`
-   `PLAN.md` now treats rolling price history, session-open prices, `GET /api/prices/history/{ticker}`, and `GET /api/chat/history` as established contract. The current backend does not provide that contract: `backend/app/market/cache.py:18-63` stores only the latest `PriceUpdate`, `backend/app/market/models.py:39-48` serializes no session-open field, and `backend/app/market/stream.py:26-46` exposes only `/api/stream/prices`. Because `PLAN.md` is the shared implementation contract for agents, documenting these APIs without the corresponding code in the same change set is likely to send follow-on work in the wrong direction.
+4. Medium: The Dockerized Playwright setup points tests at the wrong host.
+   `test/docker-compose.test.yml:16-27` sets `BASE_URL=http://app:8000` for the Playwright container, but `test/playwright.config.ts:7-10` hardcodes `baseURL: "http://localhost:8000"` and never reads the environment variable. Inside that container, `localhost:8000` is not the app service, so the documented compose-based E2E run will fail before it can exercise the UI.
 
-5. Medium: `planning/PLAN.md:226`, `planning/PLAN.md:531`
-   The spec now says a fully sold position must remain in the database with `quantity=0` to preserve `avg_cost`, but the testing section still says a sold position "updates or disappears." Those are incompatible expectations, so downstream API, frontend, and test work no longer have a single correct behavior to target.
+## Validation
 
-6. Low: `planning/PLAN.md:418-421`
-   The mock LLM behavior is described as depending on "the last word of the user's message," but the actual bullets define substring matching (`contains "buy"` / `contains "watch"`). That ambiguity is small, but it will produce different mock outputs for ordinary prompts like "please buy AAPL now".
-
-## Assumptions
-
-I included the untracked `.claude*` and `independent-reviewer/` files because they are part of the current working-tree change set and appear intended to be used alongside the tracked edits.
+- `node frontend/node_modules/typescript/bin/tsc --noEmit -p frontend/tsconfig.json` completed successfully.
+- `uv run pytest tests/market/test_cache.py -q` passed after redirecting `UV_CACHE_DIR` into a writable temp directory.
+- `uv run pytest tests/test_database.py -q` did not produce a reliable signal in this sandbox because pytest could not create its temp directories without additional path overrides.

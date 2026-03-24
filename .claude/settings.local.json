@@ -3,7 +3,21 @@
     "allow": [
       "Bash(cat:*)",
       "Bash(uv run:*)",
-      "Bash(codex exec:*)"
+      "Bash(codex exec:*)",
+      "Bash(npx create-next-app@latest:*)",
+      "Bash(uv add:*)",
+      "Bash(chmod +x:*)",
+      "Bash(uv sync:*)",
+      "Bash(npx next:*)",
+      "Bash(npm run:*)",
+      "Bash(docker build:*)",
+      "Bash(curl:*)",
+      "Bash(docker compose:*)",
+      "Bash(docker run:*)",
+      "Bash(npm install:*)",
+      "Bash(npx playwright:*)",
+      "Bash(docker exec:*)",
+      "Bash(docker ps:*)"
     ]
   }
 }

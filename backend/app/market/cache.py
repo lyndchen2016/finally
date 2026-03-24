@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import time
+from collections import deque
 from threading import Lock
 
 from .models import PriceUpdate
+
+HISTORY_MAX_POINTS = 1200  # ~10 minutes at 500ms cadence
 
 
 class PriceCache:
@@ -17,6 +20,7 @@ class PriceCache:
 
     def __init__(self) -> None:
         self._prices: dict[str, PriceUpdate] = {}
+        self._history: dict[str, deque[PriceUpdate]] = {}
         self._lock = Lock()
         self._version: int = 0  # Monotonically increasing; bumped on every update
 
@@ -38,6 +42,9 @@ class PriceCache:
                 timestamp=ts,
             )
             self._prices[ticker] = update
+            if ticker not in self._history:
+                self._history[ticker] = deque(maxlen=HISTORY_MAX_POINTS)
+            self._history[ticker].append(update)
             self._version += 1
             return update
 
@@ -56,10 +63,16 @@ class PriceCache:
         update = self.get(ticker)
         return update.price if update else None
 
+    def get_history(self, ticker: str) -> list[PriceUpdate]:
+        """Return rolling price history for a ticker (up to HISTORY_MAX_POINTS)."""
+        with self._lock:
+            return list(self._history.get(ticker, []))
+
     def remove(self, ticker: str) -> None:
         """Remove a ticker from the cache (e.g., when removed from watchlist)."""
         with self._lock:
             self._prices.pop(ticker, None)
+            self._history.pop(ticker, None)
 
     @property
     def version(self) -> int:
